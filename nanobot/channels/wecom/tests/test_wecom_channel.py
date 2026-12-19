@@ -156,12 +156,13 @@ async def test_compaction_notice_policy() -> None:
         channel, client = _make_channel(with_req_id=True)
         channel.show_compaction_notices = show_notices
         if has_frame:
-            channel._chat_frames["chat1"] = _FakeFrame()
+            channel._reply_frames["chat1", "m1"] = _FakeFrame()
 
         await channel.send(
             outbound_message_for_event(
                 channel="wecom",
                 chat_id="chat1",
+                metadata={"message_id": "m1"},
                 event=ContextCompactionEvent("compact", phase, notify=notify),
             )
         )
@@ -169,25 +170,26 @@ async def test_compaction_notice_policy() -> None:
         case = f"phase={phase} show_notices={show_notices} notify={notify} has_frame={has_frame}"
         assert client.reply_stream.await_count == int((notify or show_notices) and has_frame), case
         assert client.send_message.await_count == int((notify or show_notices) and not has_frame), case
-        assert ("chat1" in channel._chat_frames) is has_frame, case
+        assert (("chat1", "m1") in channel._reply_frames) is has_frame, case
 
 
 @pytest.mark.asyncio
 async def test_send_text_progress_proactive_and_error_propagation() -> None:
     # 1. Text reply with active frame streams via reply_stream.
     channel, client = _make_channel(with_req_id=True)
-    channel._chat_frames["chat1"] = _FakeFrame()
-    await channel.send(OutboundMessage(channel="wecom", chat_id="chat1", content="hello"))
+    channel._reply_frames["chat1", "m1"] = _FakeFrame()
+    await channel.send(OutboundMessage("wecom", "chat1", "hello", metadata={"message_id": "m1"}))
     client.reply_stream.assert_called_once()
     assert client.reply_stream.call_args[0][2] == "hello"
 
     # 2. Progress event with frame streams with finish=False.
     channel, client = _make_channel(with_req_id=True)
-    channel._chat_frames["chat1"] = _FakeFrame()
+    channel._reply_frames["chat1", "m1"] = _FakeFrame()
     await channel.send(
         OutboundMessage(
             channel="wecom",
             chat_id="chat1",
+            metadata={"message_id": "m1"},
             content="thinking...",
             event=ProgressEvent(content="thinking..."),
         )
@@ -205,10 +207,10 @@ async def test_send_text_progress_proactive_and_error_propagation() -> None:
 
     # 4. Delivery exceptions propagate for ChannelManager retry.
     channel, client = _make_channel(with_req_id=True)
-    channel._chat_frames["chat1"] = _FakeFrame()
+    channel._reply_frames["chat1", "m1"] = _FakeFrame()
     client.reply_stream.side_effect = RuntimeError("boom")
     with pytest.raises(RuntimeError, match="boom"):
-        await channel.send(OutboundMessage(channel="wecom", chat_id="chat1", content="fail test"))
+        await channel.send(OutboundMessage("wecom", "chat1", "fail test", metadata={"message_id": "m1"}))
     client.reply_stream.assert_called_once()
 
 
@@ -219,9 +221,11 @@ async def test_send_media_delivery_and_fallback_paths(tmp_path: Path) -> None:
     img_path.write_bytes(b"\x89PNG\r\n")
     channel, client = _make_channel(with_req_id=True)
     frame = _FakeFrame()
-    channel._chat_frames["chat1"] = frame
+    channel._reply_frames["chat1", "m1"] = frame
     await channel.send(
-        OutboundMessage(channel="wecom", chat_id="chat1", content="see image", media=[str(img_path)])
+        OutboundMessage(
+            "wecom", "chat1", "see image", metadata={"message_id": "m1"}, media=[str(img_path)]
+        )
     )
     client.upload_media.assert_awaited_once_with(str(img_path))
     client.reply.assert_awaited_once_with(
@@ -253,10 +257,10 @@ async def test_send_media_delivery_and_fallback_paths(tmp_path: Path) -> None:
     fail_upload_path.write_bytes(b"")
     channel, client = _make_channel(with_req_id=True)
     client.upload_media.side_effect = RuntimeError("upload failed")
-    channel._chat_frames["chat1"] = _FakeFrame()
+    channel._reply_frames["chat1", "m1"] = _FakeFrame()
     await channel.send(
         OutboundMessage(
-            channel="wecom", chat_id="chat1", content="see image", media=[str(fail_upload_path)]
+            "wecom", "chat1", "see image", metadata={"message_id": "m1"}, media=[str(fail_upload_path)]
         )
     )
     assert "[file upload failed:" in client.reply_stream.await_args.args[2]
@@ -267,20 +271,20 @@ async def test_send_media_delivery_and_fallback_paths(tmp_path: Path) -> None:
     fail_deliver_path.write_bytes(b"")
     channel, client = _make_channel()
     client.reply.side_effect = RuntimeError("media send failed")
-    channel._chat_frames["chat1"] = _FakeFrame()
+    channel._reply_frames["chat1", "m1"] = _FakeFrame()
     with pytest.raises(RuntimeError, match="media send failed"):
         await channel.send(
             OutboundMessage(
-                channel="wecom", chat_id="chat1", content="", media=[str(fail_deliver_path)]
+                "wecom", "chat1", "", metadata={"message_id": "m1"}, media=[str(fail_deliver_path)]
             )
         )
 
     # 5. Missing media file skips media send and still streams text.
     channel, client = _make_channel(with_req_id=True)
-    channel._chat_frames["chat1"] = _FakeFrame()
+    channel._reply_frames["chat1", "m1"] = _FakeFrame()
     await channel.send(
         OutboundMessage(
-            channel="wecom", chat_id="chat1", content="hello", media=["/nonexistent/file.png"]
+            "wecom", "chat1", "hello", metadata={"message_id": "m1"}, media=["/nonexistent/file.png"]
         )
     )
     client.reply_stream.assert_called_once()
@@ -473,3 +477,30 @@ async def test_process_inbound_media_and_mixed_messages(tmp_path: Path) -> None:
     assert len(msg.media) == 1
     assert msg.media[0].endswith("photo.png")
     assert "[image:" in msg.content
+
+
+@pytest.mark.asyncio
+async def test_late_reply_and_proactive_delivery_with_newer_message() -> None:
+    channel, client = _make_channel(with_req_id=True)
+    frames: list[_FakeFrame] = []
+    for msg_id in ("a", "b"):
+        frame = _FakeFrame(body={
+            "msgid": msg_id,
+            "from": {"userid": "user1"},
+            "text": {"content": msg_id},
+        })
+        frames.append(frame)
+        await channel._process_message(frame, "text")
+
+    first = await channel.bus.consume_inbound()
+    await channel.send(OutboundMessage("wecom", first.chat_id, "answer", metadata=first.metadata))
+    assert client.reply_stream.await_args.args[0] is frames[0]
+
+    await channel.send(OutboundMessage("wecom", first.chat_id, "report"))
+    client.send_message.assert_awaited_once_with(
+        first.chat_id, {"msgtype": "markdown", "markdown": {"content": "report"}}
+    )
+
+    await channel.send(OutboundMessage("wecom", "other", "answer", metadata=first.metadata))
+    assert client.send_message.await_args.args[0] == "other"
+    client.reply_stream.assert_awaited_once()

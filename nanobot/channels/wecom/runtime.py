@@ -85,9 +85,8 @@ class WecomChannel(BaseChannel):
         super().__init__(config, bus)
         self.config: WecomConfig = config
         self._client: Any = None
-        self._processed_message_ids: OrderedDict[str, None] = OrderedDict()
+        self._reply_frames: OrderedDict[tuple[str, str], Any] = OrderedDict()
         self._generate_req_id: Callable[[str], str] | None = None
-        self._chat_frames: dict[str, Any] = {}
 
     async def start(self) -> None:
         """Start the WeCom bot with WebSocket long connection."""
@@ -223,17 +222,18 @@ class WecomChannel(BaseChannel):
             if not self.is_allowed(sender_id):
                 return
 
-            if msg_id in self._processed_message_ids:
-                return
-            self._processed_message_ids[msg_id] = None
-
-            while len(self._processed_message_ids) > 1000:
-                self._processed_message_ids.popitem(last=False)
-
             # For single chat, chatid is the sender's userid
             # For group chat, chatid is provided in body
             chat_type = cast(str, body.get("chattype", "single"))
             chat_id = cast(str, body.get("chatid", sender_id))
+
+            # Reserve the reply frame before any media download can yield to a duplicate.
+            key = (chat_id, msg_id)
+            if key in self._reply_frames:
+                return
+            self._reply_frames[key] = frame
+            if len(self._reply_frames) > 1000:
+                self._reply_frames.popitem(last=False)
 
             content_parts: list[str] = []
             media_paths: list[str] = []
@@ -318,8 +318,6 @@ class WecomChannel(BaseChannel):
             if not content:
                 return
 
-            self._chat_frames[chat_id] = frame
-
             await self._handle_message(
                 sender_id=sender_id,
                 chat_id=chat_id,
@@ -383,7 +381,8 @@ class WecomChannel(BaseChannel):
             content = (msg.content or "").strip()
             is_progress = isinstance(msg.event, ProgressEvent)
 
-            frame = self._chat_frames.get(msg.chat_id)
+            msg_id = msg.metadata.get("message_id")
+            frame = self._reply_frames.get((msg.chat_id, msg_id)) if isinstance(msg_id, str) else None
 
             for file_path in msg.media or []:
                 if not os.path.isfile(file_path):
